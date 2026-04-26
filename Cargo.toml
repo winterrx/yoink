@@ -1,0 +1,26 @@
+[package]
+name = "yoink"
+version = "0.1.0"
+edition = "2021"
+description = "yoink Bluetooth audio devices between hosts (macOS)"
+license = "MIT"
+repository = "https://github.com/winterrx/yoink"
+readme = "README.md"
+keywords = ["bluetooth", "macos", "cli", "audio", "airpods"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "yoink"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
