@@ -4,13 +4,16 @@
 //! `switchaudio-osx` to route the system audio output to the device after
 //! a successful grab.
 
+use std::collections::HashMap;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const DEFAULT_WAIT_SECONDS: u64 = 300;
 const GRAB_CONFIRM_TIMEOUT: Duration = Duration::from_secs(8);
@@ -28,7 +31,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 )]
 struct Cli {
     /// Case-insensitive substring of the paired device name.
-    /// Defaults to $YOINK_DEVICE if set. Required for everything except `list`.
+    /// Falls back to $YOINK_DEVICE, then the device saved with `yoink link`.
+    /// Required for everything except `list`, `link`, and `unlink`.
     #[arg(short, long, env = "YOINK_DEVICE", global = true)]
     device: Option<String>,
 
@@ -58,6 +62,16 @@ enum Cmd {
         #[arg(long, default_value_t = DEFAULT_WAIT_SECONDS)]
         timeout: u64,
     },
+    /// Save a default device so future commands don't need --device.
+    /// With no name, picks interactively from paired devices.
+    Link {
+        /// Case-insensitive substring of a paired device name.
+        /// Multiple words are joined, so `yoink link SESH 2` works.
+        #[arg(trailing_var_arg = true)]
+        name: Vec<String>,
+    },
+    /// Forget the saved default device.
+    Unlink,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,6 +128,45 @@ fn require_blueutil() -> Result<()> {
     Ok(())
 }
 
+/// Reads user-set Bluetooth nicknames from `system_profiler`, keyed by
+/// normalized MAC. Works around a `blueutil` quirk where a connected device
+/// reports its GAP-advertised name (e.g. "AirPods Pro") instead of the user's
+/// renamed nickname (e.g. "SESH 2") shown in System Settings.
+fn nickname_overrides() -> HashMap<String, String> {
+    let out = match Command::new("system_profiler")
+        .args(["SPBluetoothDataType", "-json"])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return HashMap::new(),
+    };
+    let v: serde_json::Value = match serde_json::from_slice(&out.stdout) {
+        Ok(v) => v,
+        Err(_) => return HashMap::new(),
+    };
+    let mut map = HashMap::new();
+    let Some(top) = v.get("SPBluetoothDataType").and_then(|x| x.as_array()) else {
+        return map;
+    };
+    for entry in top {
+        for key in ["device_connected", "device_not_connected"] {
+            let Some(arr) = entry.get(key).and_then(|x| x.as_array()) else {
+                continue;
+            };
+            for item in arr {
+                let Some(obj) = item.as_object() else { continue };
+                for (name, info) in obj {
+                    let Some(addr) = info.get("device_address").and_then(|x| x.as_str()) else {
+                        continue;
+                    };
+                    map.insert(normalize_mac(addr), name.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
 fn paired_devices() -> Result<Vec<Device>> {
     let out = Command::new("blueutil")
         .args(["--paired", "--format", "json"])
@@ -126,14 +179,49 @@ fn paired_devices() -> Result<Vec<Device>> {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let devices: Vec<Device> = serde_json::from_slice(&out.stdout)
+    let mut devices: Vec<Device> = serde_json::from_slice(&out.stdout)
         .context("could not parse blueutil JSON output")?;
+    let nicknames = nickname_overrides();
+    for d in devices.iter_mut() {
+        if let Some(nick) = nicknames.get(&normalize_mac(&d.address)) {
+            d.name = Some(nick.clone());
+        }
+    }
     Ok(devices)
 }
 
+fn looks_like_mac(s: &str) -> bool {
+    let parts: Vec<&str> = s.split(|c| c == ':' || c == '-').collect();
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn normalize_mac(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
 fn find_device(query: &str) -> Result<Device> {
+    let devices = paired_devices()?;
+
+    if looks_like_mac(query) {
+        let q = normalize_mac(query);
+        for d in devices {
+            if normalize_mac(&d.address) == q {
+                return Ok(d);
+            }
+        }
+        bail!(
+            "no paired device with address {query}. Run `yoink list` to see what's available."
+        );
+    }
+
     let q = query.to_lowercase();
-    let mut matches: Vec<Device> = paired_devices()?
+    let mut matches: Vec<Device> = devices
         .into_iter()
         .filter(|d| {
             d.name
@@ -221,10 +309,54 @@ fn switchaudio_set_output(name: &str, log: &Logger) {
     ));
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
+}
+
+fn config_path() -> Result<PathBuf> {
+    let home = std::env::var("HOME").context("$HOME not set")?;
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("yoink")
+        .join("config.json"))
+}
+
+fn read_config() -> Result<Config> {
+    let path = config_path()?;
+    if !path.exists() {
+        return Ok(Config::default());
+    }
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let cfg: Config = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    Ok(cfg)
+}
+
+fn write_config(cfg: &Config) -> Result<()> {
+    let path = config_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(cfg)?;
+    std::fs::write(&path, json)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
+}
+
 fn require_device(cli: &Cli) -> Result<String> {
-    cli.device
-        .clone()
-        .ok_or_else(|| anyhow!("no device specified. Pass --device or set $YOINK_DEVICE."))
+    if let Some(d) = cli.device.clone() {
+        return Ok(d);
+    }
+    if let Ok(cfg) = read_config() {
+        if let Some(d) = cfg.device {
+            return Ok(d);
+        }
+    }
+    bail!("no device specified. Run `yoink link` to pick one, or pass --device / set $YOINK_DEVICE.")
 }
 
 fn cmd_list() -> Result<()> {
@@ -239,6 +371,76 @@ fn cmd_list() -> Result<()> {
             d.connected,
             d.paired
         );
+    }
+    Ok(())
+}
+
+fn pick_device_interactively(devices: Vec<Device>) -> Result<Device> {
+    println!("Paired Bluetooth devices:");
+    for (i, d) in devices.iter().enumerate() {
+        let conn = if d.connected { " [connected]" } else { "" };
+        println!(
+            "  {:>2}. {:<24} {}{}",
+            i + 1,
+            d.display_name(),
+            d.address,
+            conn
+        );
+    }
+    print!("Select device [1-{}]: ", devices.len());
+    io::stdout().flush().ok();
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .context("failed to read selection")?;
+    let n: usize = line
+        .trim()
+        .parse()
+        .with_context(|| format!("\"{}\" is not a number", line.trim()))?;
+    if n < 1 || n > devices.len() {
+        bail!("selection out of range (1-{})", devices.len());
+    }
+    let mut devices = devices;
+    Ok(devices.remove(n - 1))
+}
+
+fn cmd_link(name_parts: Vec<String>, log: &Logger) -> Result<()> {
+    require_blueutil()?;
+    let devices = paired_devices()?;
+    if devices.is_empty() {
+        bail!("no paired Bluetooth devices found. Pair the device in System Settings first.");
+    }
+
+    let chosen = if name_parts.is_empty() {
+        pick_device_interactively(devices)?
+    } else {
+        let query = name_parts.join(" ");
+        find_device(&query)?
+    };
+
+    let display = chosen.display_name().to_string();
+    let mut cfg = read_config().unwrap_or_default();
+    cfg.device = Some(chosen.address.clone());
+    write_config(&cfg)?;
+
+    println!("linked \"{}\" ({})", display, chosen.address);
+    log.info(&format!("config: {}", config_path()?.display()));
+    log.info("pinned by address — survives device renames on (re)connect");
+    log.info("override anytime with --device or $YOINK_DEVICE");
+    Ok(())
+}
+
+fn cmd_unlink(log: &Logger) -> Result<()> {
+    let path = config_path()?;
+    let mut cfg = read_config().unwrap_or_default();
+    match cfg.device.take() {
+        Some(prev) => {
+            write_config(&cfg)?;
+            println!("unlinked \"{prev}\"");
+            log.info(&format!("config: {}", path.display()));
+        }
+        None => println!("no device was linked"),
     }
     Ok(())
 }
@@ -395,6 +597,8 @@ fn main() {
         Cmd::Release => cmd_release(&cli, &log).map(|_| 0),
         Cmd::Toggle => cmd_toggle(&cli, &log).map(|_| 0),
         Cmd::Wait { timeout } => cmd_wait(&cli, &log, *timeout).map(|_| 0),
+        Cmd::Link { name } => cmd_link(name.clone(), &log).map(|_| 0),
+        Cmd::Unlink => cmd_unlink(&log).map(|_| 0),
     };
 
     match result {
